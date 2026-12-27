@@ -1,0 +1,668 @@
+
+const express = require('express');
+const path = require('path');
+const fs = require('fs');
+const { chromium } = require('playwright');
+
+const app = express();
+
+const PORT = Number(process.env.PORT || 3000);
+const API_KEY = process.env.API_KEY || 'change-this-secret';
+
+const BRAVE_PATH = process.env.BRAVE_PATH ||
+  'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe';
+
+const PROFILE_DIR = process.env.PROFILE_DIR ||
+  'C:\\BraveProfiles\\youssef\\profile1';
+
+const SCREENSHOT_DIR = path.join(__dirname, 'screenshots');
+
+app.use(express.json({ limit: '10mb' }));
+
+let context = null;
+let page = null;
+let requestQueue = Promise.resolve();
+
+function enqueue(task) {
+  const result = requestQueue.then(task, task);
+  requestQueue = result.catch(() => {});
+  return result;
+}
+
+function authenticate(req, res, next) {
+  const bearer = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const key = req.headers['x-api-key'] || bearer;
+
+  if (!key || key !== API_KEY) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized'
+    });
+  }
+
+  next();
+}
+
+function normalizeAction(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Invalid browser action');
+  }
+
+  let actionName;
+  let data;
+
+  if (typeof input.action === 'string') {
+    actionName = input.action;
+    data = { ...input };
+    delete data.action;
+  } else if (typeof input.type === 'string') {
+    actionName = input.type;
+    data = { ...input };
+    delete data.type;
+  } else {
+    const keys = Object.keys(input);
+
+    if (keys.length !== 1) {
+      throw new Error('Invalid browser action format');
+    }
+
+    actionName = keys[0];
+    const value = input[actionName];
+
+    data = value && typeof value === 'object' && !Array.isArray(value)
+      ? { ...value }
+      : { value };
+  }
+
+  const aliases = {
+    open: 'navigate',
+    open_url: 'navigate',
+    goto: 'navigate',
+    navigate: 'navigate',
+
+    type: 'fill',
+    input: 'fill',
+    fill: 'fill',
+
+    keypress: 'press',
+    keyboard: 'press',
+    press: 'press',
+
+    scroll: 'scroll',
+    scroll_down: 'scroll',
+    scroll_up: 'scroll',
+
+    wait: 'wait',
+    waitfor: 'waitFor',
+    wait_for: 'waitFor',
+
+    extract: 'extract',
+    screenshot: 'screenshot',
+    pageinfo: 'pageInfo',
+    page_info: 'pageInfo',
+
+    inspect_videos: 'inspectVideos',
+    inspectvideos: 'inspectVideos',
+
+    find_and_click: 'findAndClick',
+    findandclick: 'findAndClick',
+
+    click: 'click',
+    select: 'select',
+    back: 'back',
+    reload: 'reload',
+
+    close: 'closeBrowser',
+    closebrowser: 'closeBrowser',
+    close_browser: 'closeBrowser'
+  };
+
+  const type = aliases[String(actionName).toLowerCase()];
+
+  if (!type) {
+    throw new Error(`Unsupported action: ${actionName}`);
+  }
+
+  if (type === 'fill') {
+    data.value = data.value ?? data.text ?? data.content ?? '';
+  }
+
+  if (type === 'navigate') {
+    data.url = data.url ?? data.href;
+  }
+
+  if (type === 'wait') {
+    data.ms = data.ms ?? data.time ?? data.milliseconds ?? 1000;
+  }
+
+  if (type === 'press') {
+    data.key = data.key ?? data.text;
+  }
+
+  if (type === 'scroll') {
+    const name = String(actionName).toLowerCase();
+
+    data.deltaY = data.deltaY ??
+      (name === 'scroll_up' ? -700 : 700);
+
+    data.deltaX = data.deltaX ?? 0;
+  }
+
+  return { type, ...data };
+}
+
+async function getBrowserPage() {
+  if (!context) {
+    if (!fs.existsSync(BRAVE_PATH)) {
+      throw new Error(`Brave not found: ${BRAVE_PATH}`);
+    }
+
+    fs.mkdirSync(PROFILE_DIR, { recursive: true });
+    fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+
+    context = await chromium.launchPersistentContext(PROFILE_DIR, {
+      executablePath: BRAVE_PATH,
+      headless: false,
+      viewport: null,
+      args: [
+        '--start-maximized',
+        '--no-first-run',
+        '--no-default-browser-check'
+      ]
+    });
+
+    context.on('page', newPage => {
+      page = newPage;
+    });
+
+    context.on('close', () => {
+      context = null;
+      page = null;
+    });
+  }
+
+  if (page && !page.isClosed()) {
+    return page;
+  }
+
+  const pages = context.pages();
+
+  page = pages.length
+    ? pages[pages.length - 1]
+    : await context.newPage();
+
+  return page;
+}
+
+async function closeBrowser() {
+  if (!context) {
+    return { closed: true, alreadyClosed: true };
+  }
+
+  const currentContext = context;
+
+  context = null;
+  page = null;
+
+  await currentContext.close();
+
+  return { closed: true };
+}
+
+// Collect visible YouTube video titles and links
+async function inspectVideos(currentPage) {
+  return currentPage.evaluate(() => {
+    const anchors = Array.from(
+      document.querySelectorAll('a#video-title, a[href*="/watch?v="]')
+    );
+
+    const seen = new Set();
+    const videos = [];
+
+    for (const anchor of anchors) {
+      const title =
+        anchor.getAttribute('title') ||
+        anchor.innerText ||
+        anchor.textContent ||
+        '';
+
+      const href = anchor.href;
+
+      if (!title.trim() || !href || !href.includes('/watch')) {
+        continue;
+      }
+
+      if (seen.has(href)) continue;
+      seen.add(href);
+
+      videos.push({
+        title: title.trim(),
+        url: href
+      });
+    }
+
+    return videos.slice(0, 40);
+  });
+}
+
+async function runAction(rawAction, index) {
+  const action = normalizeAction(rawAction);
+
+  if (action.type === 'closeBrowser') {
+    return closeBrowser();
+  }
+
+  const currentPage = await getBrowserPage();
+  const selector = action.selector;
+  const timeout = Number(action.timeout || 15000);
+
+  switch (action.type) {
+
+    case 'navigate': {
+      if (!action.url) {
+        throw new Error('navigate requires url');
+      }
+
+      const url = new URL(action.url);
+
+      if (!['http:', 'https:'].includes(url.protocol)) {
+        throw new Error('Only HTTP and HTTPS URLs are allowed');
+      }
+
+      await currentPage.goto(url.href, {
+        waitUntil: action.waitUntil || 'domcontentloaded',
+        timeout
+      });
+
+      return {
+        url: currentPage.url(),
+        title: await currentPage.title()
+      };
+    }
+
+    case 'click': {
+      // Coordinate click: { type:"click", x:500, y:400 }
+      if (
+        Number.isFinite(Number(action.x)) &&
+        Number.isFinite(Number(action.y)) &&
+        action.x !== undefined &&
+        action.y !== undefined
+      ) {
+        await currentPage.mouse.click(
+          Number(action.x),
+          Number(action.y),
+          {
+            button: action.button || 'left',
+            clickCount: Number(action.clickCount || 1)
+          }
+        );
+
+        return {
+          clickedCoordinates: {
+            x: Number(action.x),
+            y: Number(action.y)
+          }
+        };
+      }
+
+      // Text-based click
+      if (action.text) {
+        const locator = currentPage.getByText(
+          String(action.text),
+          { exact: Boolean(action.exact) }
+        ).first();
+
+        await locator.click({ timeout });
+
+        return { clickedText: action.text };
+      }
+
+      // Selector-based click
+      if (selector) {
+        await currentPage.locator(selector).first().click({ timeout });
+
+        return { clickedSelector: selector };
+      }
+
+      throw new Error(
+        'click requires x/y coordinates, text, or selector'
+      );
+    }
+
+    case 'findAndClick': {
+      const query = String(
+        action.query || action.text || action.title || ''
+      ).trim();
+
+      if (!query) {
+        throw new Error('findAndClick requires query or title');
+      }
+
+      // YouTube video-title links
+      const videoLinks = currentPage.locator(
+        'a#video-title, a[href*="/watch?v="]'
+      );
+
+      const count = await videoLinks.count();
+
+      for (let i = 0; i < Math.min(count, 100); i++) {
+        const item = videoLinks.nth(i);
+
+        const title = (
+          await item.getAttribute('title') ||
+          await item.innerText().catch(() => '')
+        ).trim();
+
+        if (
+          title &&
+          title.toLowerCase().includes(query.toLowerCase())
+        ) {
+          await item.click({ timeout });
+
+          return {
+            clicked: true,
+            title,
+            url: currentPage.url()
+          };
+        }
+      }
+
+      throw new Error(
+        `No visible video title matched: ${query}. Inspect videos first.`
+      );
+    }
+
+    case 'inspectVideos': {
+      const videos = await inspectVideos(currentPage);
+
+      return {
+        pageUrl: currentPage.url(),
+        pageTitle: await currentPage.title(),
+        count: videos.length,
+        videos
+      };
+    }
+
+    case 'fill': {
+      if (!selector) {
+        throw new Error('fill requires selector');
+      }
+
+      await currentPage.locator(selector).first().fill(
+        String(action.value),
+        { timeout }
+      );
+
+      return { filled: selector };
+    }
+
+    case 'press': {
+      if (!action.key) {
+        throw new Error('press requires key');
+      }
+
+      if (selector) {
+        await currentPage.locator(selector).first().press(
+          String(action.key),
+          { timeout }
+        );
+      } else {
+        await currentPage.keyboard.press(String(action.key));
+      }
+
+      return { pressed: action.key };
+    }
+
+    case 'scroll': {
+      const deltaY = Number(action.deltaY ?? 700);
+      const deltaX = Number(action.deltaX ?? 0);
+
+      if (selector) {
+        await currentPage.locator(selector).evaluate(
+          (element, data) => {
+            element.scrollBy(data.deltaX, data.deltaY);
+          },
+          { deltaX, deltaY }
+        );
+      } else {
+        const viewport = currentPage.viewportSize();
+
+        const x = Number(action.x ?? (viewport ? viewport.width / 2 : 800));
+        const y = Number(action.y ?? (viewport ? viewport.height / 2 : 600));
+
+        await currentPage.mouse.move(x, y);
+        await currentPage.mouse.wheel(deltaX, deltaY);
+      }
+
+      return { scrolled: true, deltaX, deltaY };
+    }
+
+    case 'select': {
+      if (!selector) {
+        throw new Error('select requires selector');
+      }
+
+      const value = action.value ?? action.option;
+
+      if (value === undefined) {
+        throw new Error('select requires value or option');
+      }
+
+      await currentPage.locator(selector).first().selectOption(
+        String(value),
+        { timeout }
+      );
+
+      return { selected: value };
+    }
+
+    case 'wait': {
+      const ms = Math.max(
+        0,
+        Math.min(Number(action.ms) || 0, 120000)
+      );
+
+      await currentPage.waitForTimeout(ms);
+
+      return { waited: ms };
+    }
+
+    case 'waitFor': {
+      if (selector) {
+        await currentPage.locator(selector).first().waitFor({
+          state: action.state || 'visible',
+          timeout
+        });
+
+        return {
+          selector,
+          state: action.state || 'visible'
+        };
+      }
+
+      await currentPage.waitForLoadState(
+        action.state || 'domcontentloaded',
+        { timeout }
+      );
+
+      return { state: action.state || 'domcontentloaded' };
+    }
+
+    case 'extract': {
+      if (action.mode === 'videos') {
+        const videos = await inspectVideos(currentPage);
+
+        return {
+          count: videos.length,
+          videos
+        };
+      }
+
+      const target = currentPage.locator(selector || 'body').first();
+      const attribute = action.attribute || 'innerText';
+
+      let value;
+
+      if (attribute === 'innerText') {
+        value = await target.innerText({ timeout });
+      } else if (attribute === 'textContent') {
+        value = await target.textContent({ timeout });
+      } else if (attribute === 'value') {
+        value = await target.inputValue({ timeout });
+      } else {
+        value = await target.getAttribute(attribute, { timeout });
+      }
+
+      return {
+        selector: selector || 'body',
+        attribute,
+        value
+      };
+    }
+
+    case 'screenshot': {
+      fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+
+      const filename = `screenshot-${Date.now()}-${index + 1}.png`;
+      const filepath = path.join(SCREENSHOT_DIR, filename);
+
+      await currentPage.screenshot({
+        path: filepath,
+        fullPage: Boolean(action.fullPage)
+      });
+
+      return {
+        screenshot: filepath,
+        filename
+      };
+    }
+
+    case 'pageInfo':
+      return {
+        url: currentPage.url(),
+        title: await currentPage.title()
+      };
+
+    case 'back':
+      await currentPage.goBack({
+        waitUntil: action.waitUntil || 'domcontentloaded',
+        timeout
+      });
+
+      return { url: currentPage.url() };
+
+    case 'reload':
+      await currentPage.reload({
+        waitUntil: action.waitUntil || 'domcontentloaded',
+        timeout
+      });
+
+      return {
+        url: currentPage.url(),
+        title: await currentPage.title()
+      };
+
+    default:
+      throw new Error(`Unsupported action: ${action.type}`);
+  }
+}
+
+app.get('/health', (req, res) => {
+  res.json({
+    success: true,
+    browser: 'Brave',
+    browserOpen: Boolean(context),
+    headless: false,
+    currentUrl: page && !page.isClosed() ? page.url() : null
+  });
+});
+
+app.post('/execute', authenticate, async (req, res) => {
+  try {
+    const actions = Array.isArray(req.body.actions)
+      ? req.body.actions
+      : (req.body.action || req.body.type ? [req.body] : null);
+
+    if (!actions || actions.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide a non-empty actions array'
+      });
+    }
+
+    const results = await enqueue(async () => {
+      const output = [];
+
+      for (let i = 0; i < actions.length; i++) {
+        try {
+          const result = await runAction(actions[i], i);
+
+          output.push({
+            index: i,
+            success: true,
+            result
+          });
+        } catch (error) {
+          output.push({
+            index: i,
+            success: false,
+            error: error.message
+          });
+
+          throw Object.assign(new Error(error.message), {
+            actionResults: output,
+            failedIndex: i
+          });
+        }
+      }
+
+      return output;
+    });
+
+    res.json({
+      success: true,
+      results
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error.message,
+      failedIndex: error.failedIndex ?? null,
+      results: error.actionResults || []
+    });
+  }
+});
+
+app.post('/close', authenticate, async (req, res) => {
+  try {
+    const result = await enqueue(closeBrowser);
+
+    res.json({ success: true, result });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server running: http://localhost:${PORT}`);
+  console.log('Browser: Brave | Visible: ON');
+  console.log('Browser remains open between tasks.');
+  console.log(`Profile: ${PROFILE_DIR}`);
+});
+
+async function shutdown() {
+  try {
+    await closeBrowser();
+  } catch (error) {
+    console.error(error.message);
+  }
+
+  process.exit(0);
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
